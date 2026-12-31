@@ -15,9 +15,14 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
-#include <omp.h>
-#ifdef __AVX512F__
+#include "parallel.hpp"
+#include "isa.hpp"
+#if defined(WARPMSA_PANEL)
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#else
 #include <immintrin.h>
+#endif
 #endif
 
 namespace exact {
@@ -113,15 +118,16 @@ Path cpu_path(const Rows &seqs, const Metric &metric, int threads) {
     pivot.reset(seqs[q]);
     const int max_words=(int(metric.p.size()/2)+63)/64;
     std::vector<U64> scratch(size_t(threads)*max_words);
-    #pragma omp parallel num_threads(threads)
-    {
-        const int tid=omp_get_thread_num();
+    // The longest sequence is first. Reserve every word before the first
+    // barrier so the shared mask never allocates during the parallel scan.
+    pivot.table.reserve(size_t(max_words)*24);
+    run_team(threads,[&](int tid,int team,auto sync){
         auto *buf=scratch.data()+size_t(max_words)*tid;
         for (int step=1;step<n;step++) {
             Edge winner{};
             int size=int(seqs[q].size());
-            #pragma omp for schedule(static,64) nowait
-            for (int i=1;i<n;i++) {
+            for (int base=1+tid*64;base<n;base+=team*64)
+            for (int i=base;i<std::min(base+64,n);i++) {
                 if (seen[i]) continue;
                 int len=int(seqs[i].size());
                 // Monotone distance at the maximum possible LCS.
@@ -133,23 +139,23 @@ Path cpu_path(const Rows &seqs, const Metric &metric, int threads) {
                 if (best[i]<winner) winner=best[i];
             }
             slots[tid].edge=winner;
-            #pragma omp barrier
-            #pragma omp single
-            {
+            sync();
+            if (!tid) {
                 Edge next{};
-                for (int i=0;i<omp_get_num_threads();i++)
+                for (int i=0;i<team;i++)
                     if (slots[i].edge<next) next=slots[i].edge;
                 q=seen[next.a]?next.b:next.a;
                 seen[q]=1;
                 path.push_back(next);
                 if (step+1<n) pivot.reset(seqs[q]);
             }
+            sync();
         }
-    }
+    });
     return path;
 }
 
-#ifdef __AVX512F__
+#ifdef WARPMSA_PANEL
 // E2: transpose masks once, then broadcast a query residue to eight
 // adjacent (length-sorted) targets. Unknown symbols share a zero plane.
 struct alignas(64) Eight { U64 bits[8]{}; };
@@ -160,6 +166,7 @@ struct alignas(64) Panel {
 };
 struct alignas(64) Pick { Edge edge; int target=-1; };
 
+#if defined(__AVX512F__)
 // s is the complement of the 0/1 derivative of the LCS score row.
 // t = s & hits; s' = (s+t) | (s^t). Propagate addition carries
 // between limbs, never between targets. With t a subset of s, carry
@@ -200,6 +207,9 @@ inline Eight lengths8(const Eight* masks,const std::string& query) {
     return counts;
 }
 
+#else
+#include "panel_lcs.hpp"
+#endif
 using Count8=Eight(*)(const Eight*,const std::string&);
 constexpr Count8 kernels8[]={
     nullptr,lengths8<1>,lengths8<2>,lengths8<3>,lengths8<4>,
@@ -234,9 +244,7 @@ Path panel_path(const Rows& rows,const Metric& metric,int threads) {
     }
     std::vector<Pick> slots(2*threads);
     Path path(n-1);
-    #pragma omp parallel num_threads(threads)
-    {
-        const int tid=omp_get_thread_num(), team=omp_get_num_threads();
+    run_team(threads,[&](int tid,int team,auto sync){
         int q=0;
         for(int step=0;step<n-1;++step) {
             Pick best{};
@@ -272,14 +280,14 @@ Path panel_path(const Rows& rows,const Metric& metric,int threads) {
             // per cut; each worker independently selects the same edge.
             Pick* current=slots.data()+(step&1)*threads;
             current[tid]=best;
-            #pragma omp barrier
+            sync();
             for(int t=0;t<team;++t)
                 if(current[t].edge<best.edge) best=current[t];
             q=best.target;
             if(!tid) path[step]=best.edge;
         }
-    }
-    std::fprintf(stderr,"CPU_TREE lcs=avx512x8 mask_bytes=%zu panels=%d\n",masks.size()*sizeof(Eight),groups);
+    });
+    std::fprintf(stderr,"CPU_TREE lcs=" WARPMSA_PANEL " mask_bytes=%zu panels=%d\n",masks.size()*sizeof(Eight),groups);
     return path;
 }
 #endif
@@ -411,21 +419,19 @@ Path cuda_path(const Rows &seqs,const Metric &metric,int threads) {
     }
     // Verify all selected distances with the independent CPU recurrence.
     // This does not certify the unselected cuts; separate oracle tests do.
-    int failures=0;
+    std::atomic<int> failures{0};
     int nt=std::min(threads,(in.n+1023)/1024);
-    #pragma omp parallel num_threads(nt) reduction(+:failures)
-    {
+    run_team(nt,[&](int id,int workers,auto){
         Mask x;
         std::vector<U64> state((m+63)/64);
-        #pragma omp for schedule(dynamic,128)
-        for (int i=0;i<in.n-1;i++) {
+        for (int i=id;i<in.n-1;i+=workers) {
             auto [d,a,b]=path[i];
             if (in.lens[a]>in.lens[b]) std::swap(a,b);
             x.reset(seqs[a]);
             int l=x.length(seqs[b],state.data());
-            failures+=(metric(int(in.lens[a]+in.lens[b]),l)!=d);
+            if(metric(int(in.lens[a]+in.lens[b]),l)!=d) ++failures;
         }
-    }
+    });
     check(!failures,"CPU distance audit of GPU edges failed");
     std::fprintf(stderr,"EXACT_TREE engine=%s n=%d maxlen=%d rankcount=%zu alloc=%zu kernel_ms=%.3f iters=%d audited=%zu device=%s\n",
                  run.engine.c_str(),in.n,m,in.values.size(),run.bytes,run.gpu_ms,
@@ -461,11 +467,21 @@ Tree build_tree(const Rows &seqs,int threads,bool gpu) {
 #endif
     } else {
         const int workers=std::min(threads,1+(int(seqs.size())-1)/128);
-#ifdef __AVX512F__
+#ifdef WARPMSA_PANEL
         const char* force=std::getenv("EXACT_SCALAR_LCS");
-        const size_t bound=((seqs.size()+6)/8)*21*((m+63)/64)*sizeof(Eight);
+        // Charge actual mask storage, not the longest row times every row.
+        // One transposed panel has 21 planes of the longest lane's word count.
+        // The cap applies only to CPU masks; it does not alter GPU routing.
+        constexpr size_t budget=size_t(1024)<<20;
+        size_t bound=0;
+        for(size_t i=1;i<seqs.size() && bound<=budget;i+=8){
+            size_t longest=0;
+            for(size_t j=i;j<std::min(i+8,seqs.size());++j)
+                longest=std::max(longest,seqs[j].size());
+            bound+=21*((longest+63)/64)*sizeof(Eight);
+        }
         if((!force || std::string_view(force)!="1") && seqs.size()>=9 &&
-           m<=1024 && bound<=(64ull<<20)) {
+           m<=1024 && bound<=budget) {
             p=panel_path(seqs,metric,workers);
         } else
 #endif

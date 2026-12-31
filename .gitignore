@@ -31,8 +31,17 @@ Thumbs.db
 *.tar
 *.xz
 *.csv
+!bench/manifest.csv
 *.tsv
 *.jsonl
 *.trace
 /data/
 /results/
+/out/
+/cmake-*/
+/build-*/
+/small-runs/
+/one-family/
+*.tfa
+*.afa
+*.tgz

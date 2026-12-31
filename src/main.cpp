@@ -5,6 +5,7 @@
 #include "tree.hpp"
 #include "newick.hpp"
 #include "pfasum.hpp"
+#include "accurate.hpp"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -18,10 +19,19 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
-#include <omp.h>
+#include "parallel.hpp"
+#include "isa.hpp"
 #include <mutex>
 #include <unordered_set>
 #include <string_view>
+#include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace exact {
 using namespace std;
@@ -75,7 +85,7 @@ struct Input {
                 repr.push_back(i);
                 auto seq=encoded[i];
                 for(char& x:seq) x=alphabet[uint8_t(x)];
-                upper.push_back(move(seq));
+                upper.push_back(std::move(seq));
             } else if(raw[i]!=raw[repr.back()]) {
                 const auto& x=raw[i]; const auto& y=raw[repr.back()];
                 for(size_t j=0;j<x.size();++j)
@@ -93,6 +103,7 @@ Scoring make_scoring(int n){
     for(int i=0;i<24;++i) for(int j=0;j<24;++j) s.matrix[i][j]=pfasum[i][j];
     return s;
 }
+#include "blocks.hpp"
 struct Metrics {
     TraceStats trace;
     uint64_t merges=0,pp=0,sp=0,ss=0;
@@ -104,7 +115,7 @@ struct Plan {
     vector<string> paths;
     vector<vector<int>> positions;
     int width=0;
-    explicit Plan(Tree t):n(int(t.size())+1),tree(move(t)),paths(n-1),positions(n){}
+    explicit Plan(Tree t):n(int(t.size())+1),tree(std::move(t)),paths(n-1),positions(n){}
     void run(const Input& data,int threads,size_t limit){
         vector<int> parent(2*n-1,-1),ready;
         vector<atomic<int>> wait(n-1);
@@ -123,20 +134,19 @@ struct Plan {
         exception_ptr error;
         // Only merges are scheduled. Leaves are built on demand. The last
         // finishing child acquires its sibling and takes over the parent.
-        #pragma omp parallel for schedule(dynamic,1) num_threads(threads)
-        for(int r=0;r<int(ready.size());r++){
+        parallel_jobs(threads,int(ready.size()),[&](int r,int worker){
             try{
-                Metrics& z=metrics[omp_get_thread_num()];
+                Metrics& z=metrics[worker];
                 auto take=[&](int x)->Profile{
                     if(x<n) return leaf(data.encoded[data.repr[x]],s);
-                    return move(profiles[x-n]);
+                    return std::move(profiles[x-n]);
                 };
                 for(int v=ready[r];v>=n && !failed.load(memory_order_relaxed);){
                     double t=now();
                     auto& [u,w]=tree[v-n];
                     auto a=take(u), b=take(w);
-                    if((b.rows==1 && a.rows!=1) || (a.rows>1 && b.rows>1 &&
-                        a.nz*b.width()>=b.nz*a.width())){
+                    if(paths[v-n].empty() && ((b.rows==1 && a.rows!=1) || (a.rows>1 && b.rows>1 &&
+                        a.nz*b.width()>=b.nz*a.width()))){
                         swap(a,b); swap(u,w);
                     }
                     auto& path=paths[v-n];
@@ -154,7 +164,7 @@ struct Plan {
                         }
                     }
 #endif
-                    if(!device) path=align_path(a,b,s,limit,z.trace);
+                    if(!device && path.empty()) path=align_path(a,b,s,limit,z.trace);
                     double after=now();
                     if(parent[v]>=0) profiles[v-n]=combine(a,b,path,s);
                     z.dp+=after-before;
@@ -165,7 +175,7 @@ struct Plan {
             } catch(...){
                 if(!failed.exchange(true)) error=current_exception();
             }
-        }
+        });
         if(error) rethrow_exception(error);
         Metrics total;
         for(auto z:metrics){
@@ -193,14 +203,14 @@ struct Plan {
         stack.push_back({2*n-2,vector<int>(width)});
         iota(stack.back().pos.begin(),stack.back().pos.end(),0);
         while(!stack.empty()){
-            auto [v,p]=move(stack.back()); stack.pop_back();
+            auto [v,p]=std::move(stack.back()); stack.pop_back();
             if(v<n){
                 require(p.size()==data.upper[v].size(),"residue count mismatch");
-                positions[v]=move(p);
+                positions[v]=std::move(p);
                 continue;
             }
             auto [a,b]=tree[v-n];
-            string path=move(paths[v-n]);
+            string path=std::move(paths[v-n]);
             require(path.size()==p.size(),"trace length mismatch");
             auto length=[&](int k){return k<n?data.upper[k].size():paths[k-n].size();};
             vector<int> x,y;
@@ -209,8 +219,8 @@ struct Plan {
                 if(path[j]!='H') x.push_back(p[j]);
                 if(path[j]!='V') y.push_back(p[j]);
             }
-            stack.push_back({a,move(x)});
-            stack.push_back({b,move(y)});
+            stack.push_back({a,std::move(x)});
+            stack.push_back({b,std::move(y)});
             if(a<n || (b>=n && stack.back().pos.size()>stack[stack.size()-2].pos.size()))
                 swap(stack.back(),stack[stack.size()-2]);
         }
@@ -219,14 +229,20 @@ struct Plan {
 // Exclusive create: never truncate an existing alignment or the input.
 struct Output {
     FILE *file;
-    explicit Output(const string& filename):file(fopen(filename.c_str(),"wbx")){
+    explicit Output(const string& filename)
+#ifdef _WIN32
+        :file(filename=="-"?stdout:_wfopen(native_path(filename).c_str(),L"wbx")){
+        if(file==stdout) require(_setmode(_fileno(stdout),_O_BINARY)!=-1,"stdout binary mode");
+#else
+        :file(filename=="-"?stdout:fopen(filename.c_str(),"wbx")){
+#endif
         require(file,"output exists or cannot create output file");
     }
     void put(const string& x){
         require(fwrite(x.data(),1,x.size(),file)==x.size(),"output write failed");
     }
-    void finish(){auto p=file; file=nullptr; require(!fclose(p),"output close failed");}
-    ~Output(){if(file) fclose(file);}
+    void finish(){auto p=file; file=nullptr; require(!(p==stdout?fflush(p):fclose(p)),"output close failed");}
+    ~Output(){if(file && file!=stdout) fclose(file);}
 };
 void emit(Output& out,const Plan& plan,const Input& data,int threads,bool gzip){
     int width=plan.width;
@@ -234,10 +250,7 @@ void emit(Output& out,const Plan& plan,const Input& data,int threads,bool gzip){
     int chunk=clamp((2<<20)/stride,1,8192);
     vector<string> buffers(threads);
     for(int base=0;base<int(data.names.size());base+=chunk*threads){
-        std::exception_ptr error;
-        #pragma omp parallel for num_threads(threads) schedule(static)
-        for(int k=0;k<threads;k++){
-            try{
+        parallel_jobs(threads,threads,[&](int k,int){
             auto& block=buffers[k];
             block.clear();
             const int lo=base+k*chunk, hi=min<int>(lo+chunk,data.raw.size());
@@ -254,17 +267,22 @@ void emit(Output& out,const Plan& plan,const Input& data,int threads,bool gzip){
                 for(size_t j=0;j<pos.size();++j) p[pos[j]+pos[j]/60]=seq[j];
             }
             if(gzip) gzip_member(block);
-            }catch(...){
-                #pragma omp critical(e2_output_error)
-                { if(!error) error=std::current_exception(); }
-            }
-        }
-        if(error) std::rethrow_exception(error);
+        });
         for(auto& buf:buffers) out.put(buf);
     }
     out.finish();
 }
-constexpr const char* version="WarpMSA 0.1.0 (E3 research preview)"
+constexpr const char* version="WarpMSA 0.3.0-dev (research preview)"
+#ifdef WARPMSA_PANEL
+    " [LCS: " WARPMSA_PANEL "]"
+#else
+    " [LCS: scalar]"
+#endif
+#ifdef _OPENMP
+    " [OpenMP]"
+#else
+    " [C++ threads]"
+#endif
 #if defined(EXACT_WAVE)
     " [CPU + CUDA + experimental wave DP]";
 #elif defined(EXACT_CUDA)
@@ -273,13 +291,18 @@ constexpr const char* version="WarpMSA 0.1.0 (E3 research preview)"
     " [CPU]";
 #endif
 void help(const char *exe){
-    cout<<version<<"\nAlign ungapped protein sequences using FAMSA2 single-linkage semantics.\n\n"
+    cout<<version<<"\nAlign ungapped proteins (Exact by default, optional probabilistic Accurate).\n\n"
         <<"Usage: "<<exe<<" [options] INPUT.fa[.gz] NEW_OUTPUT\n\n"
-        <<"  -t N                 Threads, 1 to 256 (default 1)\n"
+        <<"  -t N                 Threads, 0 to 256 (default 0 = available CPUs up to 256)\n"
         <<"  --auto               Choose a guide-tree backend (default)\n"
+        <<"  --accurate           Probabilistic alignment, <=512 distinct rows. --gpu requests CUDA consistency.\n"
+        <<"  --accurate-blocks    Experimental posterior subtrees and exact profile merges\n"
+        <<"  --consistency N      Accurate consistency iterations, 0..2 (default 2)\n"
+        <<"  --full-refine        Accurate with no early stopping, up to 100 partitions\n"
         <<"  --cpu                Use a CPU tree\n"
         <<"  --gpu                Require a GPU tree (CUDA build)\n"
         <<"  --gzip               Write gzip FASTA (automatic for .gz output)\n"
+        <<"  -                    As NEW_OUTPUT, write to standard output\n"
         <<"  --tree               Write only Newick, with unique rows and simple labels\n"
         <<"  --no-refine          Skip refinement, which can change the alignment\n"
         <<"  --trace-limit BYTES  Threshold for full traceback, default 16777216\n"
@@ -298,12 +321,23 @@ size_t number(const string &flag,const string &arg){
     if(ec!=errc{} || p!=end) throw runtime_error(flag+" requires a nonnegative integer");
     return n;
 }
+int available_threads(){
+    unsigned count=0;
+#ifdef __linux__
+    cpu_set_t cpus;
+    if(sched_getaffinity(0,sizeof(cpus),&cpus)==0) count=CPU_COUNT(&cpus);
+#endif
+    if(!count) count=std::thread::hardware_concurrency();
+    return int(std::clamp(count,1u,256u));
+}
 int go(int argc,char **argv){
     double start=now();
-    int threads=1;
+    int threads=0;
     size_t limit=16ull<<20;
     bool gpu=false,off=false,treeOnly=false,automatic=true;
     bool gzip=false,deviceSet=false,options=true;
+    bool accurate=false,full=false,setCons=false,blocks=false;
+    size_t rounds=2;
     vector<string> files;
     for(int i=1;i<argc;i++){
         string x=argv[i];
@@ -317,7 +351,7 @@ int go(int argc,char **argv){
         };
         if(x=="-t"){
             const auto count=value();
-            require(count>=1 && count<=256,"-t must be between 1 and 256");
+            require(count<=256,"-t must be between 0 and 256");
             threads=int(count);
         } else if(x=="--gpu" || x=="--cpu" || x=="--auto"){
             require(!deviceSet,"choose only one of --auto, --cpu and --gpu");
@@ -326,6 +360,10 @@ int go(int argc,char **argv){
             automatic=x=="--auto";
         }
         else if(x=="--gzip") gzip=true;
+        else if(x=="--accurate") accurate=true;
+        else if(x=="--accurate-blocks") blocks=true;
+        else if(x=="--consistency"){setCons=true;rounds=value();require(rounds<=2,"--consistency needs 0, 1 or 2");}
+        else if(x=="--full-refine") full=true;
         else if(x=="--scalar") vectorize=false;
 #ifdef EXACT_WAVE
         else if(x=="--wave-min") wave_min=value();
@@ -333,10 +371,15 @@ int go(int argc,char **argv){
         else if(x=="--no-refine") off=true;
         else if(x=="--tree") treeOnly=true;
         else if(x=="--trace-limit") limit=value();
-        else if(!x.empty() && x.front()!='-') files.push_back(x);
+        else if((x=="-" && files.size()==1) || (!x.empty() && x.front()!='-')) files.push_back(x);
         else throw runtime_error("unknown option: "+x);
     }
     require(files.size()==2,"expected INPUT and NEW_OUTPUT. Run with --help for usage");
+    if(!threads) threads=available_threads();
+    require(accurate || (!setCons && !full),"--consistency and --full-refine require --accurate");
+    require(!blocks || (!accurate && !treeOnly && wave_min==SIZE_MAX),"conflicting block mode options");
+    require(!accurate || (!treeOnly && vectorize && limit==(16ull<<20) && wave_min==SIZE_MAX && !(full&&off) && (!gpu || rounds>0)),
+            "Incompatible Accurate option (tree, Exact DP flags, GPU without consistency or conflicting refinement flags)");
 #ifndef EXACT_CUDA
     require(!gpu,"--gpu requires a CUDA build. Run make gpu and use warpmsa-gpu");
 #endif
@@ -344,8 +387,10 @@ int go(int argc,char **argv){
     require(!treeOnly || !gzip,"tree export requires a plain Newick filename");
     require(gpu || wave_min==SIZE_MAX,"wave DP requires --gpu");
     // Fail early for existing paths. Output still uses exclusive creation at write time.
-    require(!filesystem::exists(filesystem::symlink_status(files[1])),"output already exists");
+    require(files[1]=="-" || !filesystem::exists(filesystem::symlink_status(native_path(files[1]))),"output already exists");
+#ifdef _OPENMP
     omp_set_dynamic(0);
+#endif
     cerr<<fixed<<setprecision(7);
     Input data(files[0]);
     double loaded=now();
@@ -360,6 +405,15 @@ int go(int argc,char **argv){
         }
     }
     int n=int(data.upper.size());
+    if(accurate){
+        Plan plan(Tree(size_t(n-1)));
+        plan.width=warp_prob::align(data.upper,threads,int(rounds),off?0:100,full,plan.positions,gpu);
+        const auto aligned=now();
+        Output out(files[1]);emit(out,plan,data,threads,gzip);
+        const auto end=now();
+        cerr<<"threads="<<threads<<" load_s="<<loaded-start<<" output_s="<<end-aligned<<" total_s="<<end-start<<'\n';
+        return 0;
+    }
     const double predispatch=now();
     const bool do_refine=!off && n>=2 && n<=1000 && !treeOnly;
     Shape shape{data.upper.size(),data.upper.front().size(),0,0};
@@ -367,7 +421,7 @@ int go(int argc,char **argv){
         shape.letters+=seq.size();
         shape.words+=(seq.size()+63)/64;
     }
-#ifdef __AVX512F__
+#ifdef WARPMSA_PANEL
     constexpr bool panelISA=true;
 #else
     constexpr bool panelISA=false;
@@ -390,7 +444,8 @@ int go(int argc,char **argv){
         for(int i:data.repr) names.push_back(data.names[i]);
         Output out(files[1]); out.put(export_tree(t,names)); out.finish(); return 0;
     }
-    Plan plan(move(t));
+    Plan plan(std::move(t));
+    if(blocks) block_paths(data,plan.tree,plan.paths,threads,off);
     plan.run(data,threads,limit);
     double merged=now();
     plan.project(data);
@@ -405,7 +460,21 @@ int go(int argc,char **argv){
     return 0;
 }
 } // namespace exact
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv){
+    try{
+        std::vector<std::string> utf8(argc);
+        std::vector<char*> args(argc);
+        for(int i=0;i<argc;i++){
+            auto s=std::filesystem::path(argv[i]).u8string();
+            utf8[i].assign(reinterpret_cast<const char*>(s.data()),s.size());
+            args[i]=utf8[i].data();
+        }
+        return exact::go(argc,args.data());
+    }
+#else
 int main(int argc,char** argv){
     try{return exact::go(argc,argv);}
+#endif
     catch(const std::exception& e){std::cerr<<"error: "<<e.what()<<'\n';return 2;}
 }

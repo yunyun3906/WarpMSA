@@ -6,16 +6,19 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <cstdio>
 #if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512BW__) && defined(__AVX512VL__)
 #include <immintrin.h>
 #define EXACT_AVX512
+#elif defined(__AVX2__) && defined(WARP_ENABLE_AVX2_DP)
+#include <immintrin.h>
+#define EXACT_AVX2
 #endif
 
 namespace exact {
 bool vectorize=true;
 namespace {
 constexpr Score minus_inf=-(Score(1)<<62);
-struct Triple { Score d,h,v; };
 struct Boundary {
     Score open,more,credit;
     int live;
@@ -34,21 +37,25 @@ inline Boundary boundary(const Profile& p,int i,const Scoring& s){
 }
 #ifdef EXACT_AVX512
 #include "simd.hpp"
+#elif defined(EXACT_AVX2)
+#include "avx2.hpp"
 #endif
-struct Solver {
+template<class Score> struct SolverT {
+    struct Triple { Score d,h,v; };
+    static constexpr Score minus_inf=-(Score(1)<<(sizeof(Score)*8-2));
     const Profile &a,&b;
     const Scoring& s;
     int m,n;
     std::vector<Boundary> cuts;
     std::vector<Triple> row;
     std::vector<Score> products;
-    Solver(const Profile& x,const Profile& y,const Scoring& score):
+    SolverT(const Profile& x,const Profile& y,const Scoring& score):
         a(x),b(y),s(score),m(x.width()),n(y.width()),cuts(n+1),row(n+1),products(n+1){
         row[0]={0,minus_inf,minus_inf};
         Score h=0;
         for(int j=1;j<=n;++j){
             cuts[j]=boundary(b,j,s);
-            h+=b.c[j].score[j==1?TO:TE]*a.rows;
+            h+=Score(b.c[j].score[j==1?TO:TE])*a.rows;
             row[j]={minus_inf,j==n?minus_inf:h,minus_inf};
         }
     }
@@ -65,33 +72,33 @@ struct Solver {
             if(nz>1){
                 for(int j=first;j<=last;++j){
                     Score sum=0;
-                    for(int k=0;k<nz;++k) sum+=col.n[ix[k]]*b.c[j].score[ix[k]];
+                    for(int k=0;k<nz;++k) sum+=Score(col.n[ix[k]])*b.c[j].score[ix[k]];
                     products[j]=sum;
                 }
             }
         }
         Triple diag=row[first-1];
         Triple left={minus_inf,minus_inf,i==m || first>1?minus_inf:
-                     (i==1?0:diag.v)+col.score[i==1?TO:TE]*b.rows};
+                     (i==1?0:diag.v)+Score(col.score[i==1?TO:TE])*b.rows};
         row[first-1]=left;
         for(int j=first;j<=last;++j){
             const Boundary &y=cuts[j];
             const Triple up=row[j];
             Score emit;
             if constexpr(Pair) emit=b.c[j].score[ix[0]];
-            else emit=nz==1?col.n[ix[0]]*b.c[j].score[ix[0]]:products[j];
+            else emit=nz==1?Score(col.n[ix[0]])*b.c[j].score[ix[0]]:products[j];
             // At D, two singletons prefer H on H/V ties. All other
             // alignments use V first. H and V prefer their own extension.
-            const Score fromH=diag.h+x.credit*y.live, fromV=diag.v+y.credit*x.live;
+            const Score fromH=diag.h+Score(x.credit)*y.live, fromV=diag.v+Score(y.credit)*x.live;
             const bool hfirst=Pair?fromH>=fromV:fromH>fromV;
             Score best=std::max(fromH,fromV);
             unsigned dcode=diag.d>best?0:(hfirst?1:2);
             Score d=std::max(diag.d,best)+emit;
             const bool cross=!Pair && i>1 && j>1;
-            Score ho=(cross?std::max(left.d,left.v):left.d)+x.open*y.live;
-            Score he=left.h+x.more*y.live;
-            Score vo=(cross?std::max(up.d,up.h):up.d)+y.open*x.live;
-            Score ve=up.v+y.more*x.live;
+            Score ho=(cross?std::max(left.d,left.v):left.d)+Score(x.open)*y.live;
+            Score he=left.h+Score(x.more)*y.live;
+            Score vo=(cross?std::max(up.d,up.h):up.d)+Score(y.open)*x.live;
+            Score ve=up.v+Score(y.more)*x.live;
             if constexpr(Save){
                 unsigned hc=he>=ho?1:(cross && left.v>=left.d?2:0);
                 unsigned vc=ve>=vo?2:(cross && up.h>=up.d?1:0);
@@ -116,7 +123,7 @@ struct Solver {
         const size_t saved=size_t(blocks-1)*(n+1);
         const size_t local=size_t(k)*n;
         stat.peak=std::max<uint64_t>(stat.peak,local+saved*sizeof(Triple));
-        auto trace=std::make_unique_for_overwrite<unsigned char[]>(local);
+        std::unique_ptr<unsigned char[]> trace(new unsigned char[local]);
         std::vector<Triple> snapshots(saved);
         for(int block=0;block+1<blocks;++block){
             std::copy(row.begin(),row.end(),snapshots.begin()+size_t(block)*(n+1));
@@ -153,15 +160,58 @@ struct Solver {
         return path;
     }
 };
+using Solver=SolverT<Score>;
+// Each consumed live residue can contribute at most one score and one
+// gap credit per opposing row. A gap-gap pair contributes nothing.
+// 4*cost*(liveA*rowsB+liveB*rowsA)<2^62 separates the two score bands.
+// Use integer division before products, including on platforms with 64-bit
+// long double. The tighter bound is used only with scalar row recurrence.
+bool within64(const Profile& a,const Profile& b,uint64_t budget){
+    for(const auto* p:{&a,&b}){
+        uint64_t other=(p==&a?b.rows:a.rows),letters=0;
+        for(int i=1;i<=p->width();i++){
+            const int* n=p->c[i].n;
+            int live=p->rows-n[GO]-n[GE]-n[TO]-n[TE];
+            if(live<0 || live>p->rows)throw std::logic_error("invalid gap counts");
+            letters+=live;
+        }
+        if(letters>budget/other)return false;
+        budget-=letters*other;
+    }
+    return true;
+}
 } // namespace
 
 std::string align_path(const Profile& a,const Profile& b,const Scoring& s,size_t limit,TraceStats& stat){
     // Bound true and unreachable-state scores with headroom for gap corrections.
     const int64_t span=int64_t(a.width())+b.width();
-    if(span>=INT32_MAX || span*(long double)a.rows*b.rows*std::max<Score>(-s.go,16000)*3 >= -minus_inf)
-        throw std::overflow_error("outside conservative int64 DP score domain");
-#ifdef EXACT_AVX512
-    if(vectorize && b.width()>=8 && size_t(a.width())*((b.width()+7)&~7)<=limit){
+    if(span>=INT32_MAX)throw std::overflow_error("profile index range");
+    // The frozen 24x24 compatibility matrix has max |score| 20405.
+    const uint64_t factor=std::max<Score>(-s.go,32768);
+    const uint64_t budget=(uint64_t(-minus_inf)-1)/(4*factor);
+    bool dense=uint64_t(span)<=budget/uint64_t(a.rows)/uint64_t(b.rows);
+#ifdef WARP_TEST_WIDE
+    dense=false;
+    const bool wide=true;
+#else
+    const bool wide=!dense && !within64(a,b,budget);
+#endif
+    if(!dense){
+#ifndef WARP_TEST_WIDE
+        std::fprintf(stderr,"bounded_dp=%s dims=%dx%d rows=%dx%d\n",
+                     wide?"int128":"residue64",a.width(),b.width(),a.rows,b.rows);
+#endif
+        if(wide){
+#if defined(__SIZEOF_INT128__)
+            SolverT<__int128_t> extended(a,b,s);
+            return a.rows==1 && b.rows==1?extended.solve<true>(limit,stat):extended.solve<false>(limit,stat);
+#else
+            throw std::overflow_error("wide DP required but compiler has no signed 128-bit integer");
+#endif
+        }
+    }
+#if defined(EXACT_AVX512) || defined(EXACT_AVX2)
+    if(dense && vectorize && b.width()>=8 && size_t(a.width())*((b.width()+7)&~7)<=limit){
         thread_local VectorRows work;
         return a.rows==1 && b.rows==1?work.run<true>(a,b,s,stat):work.run<false>(a,b,s,stat);
     }
@@ -199,7 +249,7 @@ std::string guided_path(const Profile& a,const Profile& b,const Scoring& s,
             dp.row[j]={minus_inf,minus_inf,minus_inf};
         dp.step<false,true>(i,tr.data()+offset[i],hi[i],lo[i]);
     }
-    Triple t=dp.row[n];
+    const auto t=dp.row[n];
     int state=t.d>=std::max(t.h,t.v)?0:(t.h>t.v?1:2);
     std::string path;
     int i=m,j=n;

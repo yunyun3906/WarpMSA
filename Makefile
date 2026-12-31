@@ -10,10 +10,20 @@ CUDA_COMPILE = "$(NVCC)" -std=c++17 -O3 -arch=sm_$(ARCH)
 CUDA_LIBS = -L"$(CUDA_HOME)/lib64" -L"$(CUDA_HOME)/lib" -lcudart_static -ldl -lrt -pthread
 SOURCES = $(addprefix src/,main.cpp profile.cpp dp.cpp tree.cpp refine.cpp gapopt.cpp score.cpp)
 HEADERS = $(wildcard src/*.hpp)
-PRIM = build/prim-$(ARCH).o
+PRIM = build/prim-$(ARCH).o build/consistency-$(ARCH).o
 WAVE = build/wave-$(ARCH).o
 
-.PHONY: all gpu wave check check-gpu check-wave
+.PHONY: all gpu wave check check-gpu check-wave check-accurate check-scores
+check-scores:
+	$(PYTHON) -B tests/score_contract.py
+
+check-accurate: warpmsa | build
+	$(COMPILE) tests/consistency.cpp -o build/consistency-test
+	./build/consistency-test
+	$(PYTHON) -B tests/posterior.py ./warpmsa
+	$(PYTHON) -B tests/modes.py ./warpmsa
+
+.DEFAULT_GOAL := all
 all: warpmsa
 gpu: warpmsa-gpu
 wave: warpmsa-wave
@@ -24,7 +34,10 @@ warpmsa: $(SOURCES) $(HEADERS) Makefile
 build:
 	mkdir -p $@
 
-$(PRIM): src/prim_device.cu src/prim_device.h Makefile | build
+build/prim-$(ARCH).o: src/prim_device.cu src/prim_device.h Makefile | build
+	$(CUDA_COMPILE) -c $< -o $@
+
+build/consistency-$(ARCH).o: src/consistency.cu Makefile | build
 	$(CUDA_COMPILE) -c $< -o $@
 
 $(WAVE): src/wave.cu src/common.hpp Makefile | build
@@ -53,6 +66,7 @@ check: warpmsa build/profile-test build/score-test
 
 check-gpu: warpmsa-gpu
 	$(PYTHON) tests/smoke.py ./warpmsa-gpu --gpu
+	$(PYTHON) tests/modes.py ./warpmsa-gpu --cuda
 
 check-wave: warpmsa-wave build/wave-test-$(ARCH)
 	./build/wave-test-$(ARCH)

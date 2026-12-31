@@ -11,7 +11,7 @@ inline Vec plusv(Vec x,Vec y){return _mm512_add_epi64(x,y);}
 inline Vec mul(Vec x,Vec y){return _mm512_mullo_epi64(x,y);}
 inline Vec preceding(Vec left,Vec v){return _mm512_alignr_epi64(v,left,7);}
 inline Vec inclusive(Vec v){
-    v=vmax(v,_mm512_maskz_alignr_epi64(0xfe,v,v,7) | _mm512_maskz_mov_epi64(1,v));
+    v=vmax(v,_mm512_mask_alignr_epi64(v,0xfe,v,v,7));
     v=vmax(v,_mm512_mask_alignr_epi64(v,0xfc,v,v,6));
     return vmax(v,_mm512_mask_alignr_epi64(v,0xf0,v,v,4));
 }
@@ -79,7 +79,7 @@ struct VectorRows {
                 Vec ve=plusv(upV,mul(ld(More,j),xlive));
                 Vec valueV=vmax(vo,ve);
                 Vec vc=_mm512_maskz_mov_epi64(crossV,splat(16));
-                code=code|_mm512_mask_mov_epi64(vc,_mm512_cmpge_epi64_mask(ve,vo),splat(32));
+                code=_mm512_or_si512(code,_mm512_mask_mov_epi64(vc,_mm512_cmpge_epi64_mask(ve,vo),splat(32)));
                 Vec pd=preceding(leftD,valueD), pv=preceding(leftV,valueV);
                 leftD=valueD; leftV=valueV;
                 __mmask8 crossH=allow&_mm512_cmpge_epi64_mask(pv,pd);
@@ -90,7 +90,7 @@ struct VectorRows {
                 Vec prior=preceding(carry,best);
                 carry=_mm512_permutexvar_epi64(splat(7),best);
                 Vec hc=_mm512_maskz_mov_epi64(crossH,splat(8));
-                code=code|_mm512_mask_mov_epi64(hc,_mm512_cmpge_epi64_mask(prior,candidate),splat(4));
+                code=_mm512_or_si512(code,_mm512_mask_mov_epi64(hc,_mm512_cmpge_epi64_mask(prior,candidate),splat(4)));
                 st(D,j,valueD); st(V,j,valueV); st(H,j,plusv(best,sum));
                 _mm_storel_epi64(reinterpret_cast<__m128i*>(dst+j),_mm512_cvtepi64_epi8(code));
             }

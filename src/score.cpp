@@ -16,7 +16,48 @@
 namespace exact {
 namespace {
 constexpr unsigned char gap_byte=30;
+
+// For N <= 1000 and W < 2^31, even 8*N*N*W terms of magnitude 2^63
+// fit in a signed 128-bit sum. Check the final narrowing after cancellation.
+#if defined(__SIZEOF_INT128__) && !defined(WARPMSA_PORTABLE_WIDE)
 using Wide=__int128_t;
+Score checked_score(Wide x) {
+    if(x<std::numeric_limits<Score>::min() || x>std::numeric_limits<Score>::max())
+        throw std::overflow_error("refinement score outside int64 range");
+    return Score(x);
+}
+#else
+// Two's-complement limbs for compilers without native 128-bit integers.
+// Unsigned operations preserve every bit of the bounded signed result.
+struct Wide {
+    uint64_t lo,hi;
+    Wide(Score x):lo(uint64_t(x)),hi(x<0 ? UINT64_MAX : 0) {}
+    Wide(uint64_t low,uint64_t high):lo(low),hi(high) {}
+    Wide& operator+=(Wide x) {
+        lo+=x.lo;
+        hi+=x.hi+(lo<x.lo);
+        return *this;
+    }
+    friend Wide operator+(Wide a,Wide b) { return a+=b; }
+    friend Wide operator*(Wide a,Score b) {
+        const uint64_t y=uint64_t(b);
+        // High half of a.lo*y via four unsigned 32-by-32 products.
+        const uint64_t a0=uint32_t(a.lo),a1=a.lo>>32,b0=uint32_t(y),b1=y>>32;
+        const uint64_t p=a0*b0,q=a0*b1,r=a1*b0;
+        const uint64_t carry=((p>>32)+uint32_t(q)+uint32_t(r))>>32;
+        const uint64_t high=a1*b1+(q>>32)+(r>>32)+carry;
+        // Include the high limbs of a and the sign-extended multiplier.
+        return {a.lo*y,high+a.hi*y-(b<0 ? a.lo : 0)};
+    }
+    friend Wide operator*(Score a,Wide b) { return b*a; }
+};
+Score checked_score(Wide x) {
+    const Score value=std::bit_cast<Score>(x.lo);
+    if(x.hi!=(value<0 ? UINT64_MAX : 0))
+        throw std::overflow_error("refinement score outside int64 range");
+    return value;
+}
+#endif
 
 // One value per possible starting column. An active interval is present
 // from its first through its last gap, inclusive. All rows that end a gap
@@ -73,7 +114,7 @@ struct GapTile {
     int n;
     std::unique_ptr<int[]> edges;
     std::array<int,64> added,used;
-    explicit GapTile(int rows):n(rows),edges(std::make_unique_for_overwrite<int[]>(size_t(n)*64)){}
+    explicit GapTile(int rows):n(rows),edges(new int[size_t(n)*64]){}
     void collect(const Rows& rows,int base,int width,std::vector<int>& left) {
         const int len=std::min(64,width-base);
         added.fill(0);used.fill(0);
@@ -190,9 +231,7 @@ Score evaluate_rows(const std::vector<std::string>& rows,const Scoring& s,const 
             ending[l]=0;
         }
     }
-    if(result<std::numeric_limits<Score>::min() || result>std::numeric_limits<Score>::max())
-        throw std::overflow_error("refinement score outside int64 range");
-    return Score(result);
+    return checked_score(result);
 }
 } // namespace
 
@@ -211,6 +250,39 @@ Score total_score_profile(const std::vector<std::string>& rows,const Scoring& s,
 namespace {
 using namespace exact;
 using Rows=std::vector<std::string>;
+void test_wide_score() {
+    constexpr Score low=std::numeric_limits<Score>::min();
+    constexpr Score high=std::numeric_limits<Score>::max();
+    constexpr Score factor=(Score(1)<<40)+713;
+    if(checked_score(Wide(low))!=low || checked_score(Wide(high))!=high ||
+       checked_score(Wide(low)*factor+Wide(high)*factor)!=-factor ||
+       checked_score(999*(Wide(low)*(-factor)+Wide(high)*(-factor)))!=999*factor)
+        throw std::runtime_error("wide arithmetic mismatch");
+    for(Wide x:{Wide(high)+Wide(1),Wide(low)+Wide(-1),Wide(low)*low,Wide(high)*low}) {
+        try { (void)checked_score(x); }
+        catch(const std::overflow_error&) { continue; }
+        throw std::runtime_error("wide narrowing overflow missed");
+    }
+    // Each column alone exceeds int64. Only the final score fits.
+    Scoring s{};
+    s.matrix[0][0]=high;
+    s.matrix[1][1]=low;
+    if(total_score(Rows(1000,std::string{0,1}),s)!=-499500)
+        throw std::runtime_error("wide cancellation mismatch");
+#if defined(__SIZEOF_INT128__) && defined(WARPMSA_PORTABLE_WIDE)
+    // Cross-check both limbs, including negative products and carries.
+    std::mt19937_64 gen(73191);
+    auto draw=[&]{return std::bit_cast<Score>(uint64_t(gen()));};
+    for(int i=0;i<8192;++i) {
+        const Score a=draw()/4096,b=draw(),c=draw()/4096,d=draw(),k=draw()%1001;
+        const Wide value=(Wide(a)*b+Wide(c)*d)*k;
+        const auto ref=__uint128_t((__int128_t(a)*b+__int128_t(c)*d)*k);
+        if(value.lo!=uint64_t(ref) || value.hi!=uint64_t(ref>>64))
+            throw std::runtime_error("portable/native wide differential mismatch");
+    }
+    std::cout<<"portable wide integer checks passed: 8192\n";
+#endif
+}
 // Independent pairwise oracle: scan the original ungapped-to-gapped
 // transitions of each row. Charge the first opposing residue as opening.
 Score slow_score(const Rows& rows,const Scoring& s) {
@@ -240,6 +312,7 @@ Score slow_score(const Rows& rows,const Scoring& s) {
 }
 }
 int main() {
+    test_wide_score();
     Scoring s{};
     s.go=-31337;s.ge=-401;s.to=-1201;s.te=-23;
     for(int i=0;i<24;++i) for(int j=0;j<24;++j)

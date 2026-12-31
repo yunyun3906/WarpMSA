@@ -62,9 +62,9 @@ def smoke(args, work):
     expected = output.read_bytes()
     check_alignment(expected, rows)
 
-    compressed = work / "input.fa.gz"
-    compressed.write_bytes(gzip.compress(data))
-    archived = work / "auto.fa.gz"
+    compressed = work / "input \u03b1 01.fa.gz"
+    compressed.write_bytes(gzip.compress(data[:90]) + gzip.compress(b"") + gzip.compress(data[90:]))
+    archived = work / "auto \u03b2 02.fa.gz"
     run(*opts, "--auto", compressed, archived)
     check(gzip.decompress(archived.read_bytes()) == expected, "gzip/auto mismatch")
 
@@ -90,6 +90,12 @@ def smoke(args, work):
         bad.write_bytes(data.replace(b"row00", label, 1))
         run(*opts, "--tree", bad, rejected, reject=True)
     bad.write_bytes(gzip.compress(data)[:-5])
+    run(*opts, bad, rejected, reject=True)
+    bad.write_bytes(gzip.compress(data) + gzip.compress(data)[:-1])
+    run(*opts, bad, rejected, reject=True)
+    damaged = bytearray(gzip.compress(data))
+    damaged[-8] ^= 1
+    bad.write_bytes(damaged)
     run(*opts, bad, rejected, reject=True)
     check(not rejected.exists(), "rejected request created output")
     check(source.read_bytes() == data, "input changed")

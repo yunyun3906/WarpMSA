@@ -5,30 +5,72 @@
 #include <stdexcept>
 #include <string>
 #include <limits>
+#include <filesystem>
+#include <fstream>
 namespace exact {
-// zlib detects gzip by magic and also accepts ordinary FASTA.
-// gzread validates CRC and reads concatenated gzip members.
+inline std::filesystem::path native_path(const std::string& text) {
+#ifdef _WIN32
+    return std::filesystem::path(std::u8string(text.begin(),text.end()));
+#else
+    return std::filesystem::path(text);
+#endif
+}
+// Check for Z_STREAM_END on every member. Some gzread versions can
+// return the full payload even if the final CRC or size was truncated.
 struct SequenceStream final : std::streambuf {
-    gzFile file;
-    char block[65536];
-    explicit SequenceStream(const std::string& path):file(gzopen(path.c_str(),"rb")){
+    std::ifstream file;
+    z_stream z{};
+    bool compressed=false,complete=false;
+    unsigned char input[32768];
+    char block[32768];
+    void fill(){
+        if(z.avail_in || file.eof()) return;
+        file.read(reinterpret_cast<char*>(input),sizeof(input));
+        if(file.bad() || (file.fail() && !file.eof())) throw std::runtime_error("input read failed");
+        z.next_in=input;
+        z.avail_in=static_cast<uInt>(file.gcount());
+    }
+    explicit SequenceStream(const std::string& path)
+        :file(native_path(path),std::ios::binary){
         if(!file) throw std::runtime_error("cannot open FASTA");
+        fill();
+        compressed=z.avail_in>=2 && input[0]==0x1f && input[1]==0x8b;
+        if(compressed && inflateInit2(&z,31)!=Z_OK)
+            throw std::runtime_error("cannot initialize gzip reader");
     }
     SequenceStream(const SequenceStream&)=delete;
-    ~SequenceStream(){if(file)gzclose(file);}
+    ~SequenceStream(){if(compressed) inflateEnd(&z);}
     int_type underflow() override{
-        int n=gzread(file,block,sizeof(block));
-        if(n<=0){
-            int code=0;gzerror(file,&code);
-            if(n<0 || code!=Z_OK || !gzeof(file)) throw std::runtime_error("invalid or incomplete gzip/FASTA");
-            return traits_type::eof();
+        if(!compressed){
+            fill();
+            if(!z.avail_in) return traits_type::eof();
+            auto p=reinterpret_cast<char*>(input);
+            setg(p,p,p+z.avail_in);
+            z.avail_in=0;
+            return traits_type::to_int_type(*p);
         }
-        setg(block,block,block+n);
-        return traits_type::to_int_type(*block);
+        for(;;){
+            fill();
+            if(complete){
+                if(!z.avail_in) return traits_type::eof();
+                if(inflateReset(&z)!=Z_OK) throw std::runtime_error("cannot restart gzip reader");
+                complete=false;
+            }
+            z.next_out=reinterpret_cast<Bytef*>(block);
+            z.avail_out=sizeof(block);
+            const int rc=inflate(&z,Z_NO_FLUSH);
+            if(rc!=Z_OK && rc!=Z_STREAM_END) throw std::runtime_error("invalid or incomplete gzip/FASTA");
+            complete=rc==Z_STREAM_END;
+            if(z.avail_out==sizeof(block)) continue;
+            setg(block,block,block+sizeof(block)-z.avail_out);
+            return traits_type::to_int_type(*block);
+        }
     }
     void close(){
-        auto f=file;file=nullptr;
-        if(gzclose(f)!=Z_OK)throw std::runtime_error("cannot finish input");
+        if(compressed && !complete) throw std::runtime_error("incomplete gzip member");
+        file.clear();
+        file.close();
+        if(file.fail()) throw std::runtime_error("cannot close input");
     }
 };
 // Build independent, ordered gzip members in parallel. No intermediate

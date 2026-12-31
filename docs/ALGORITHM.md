@@ -1,15 +1,16 @@
-# How WarpMSA works
+# How Exact works
 
-WarpMSA takes the members of a protein family as input. Every family uses the same scoring and routing code. The compatibility target is the default single-linkage workflow in FAMSA 2.8.22. See [provenance and references](../NOTICE.md) and [benchmark scope](../RESULTS.md).
+Exact takes the members of a protein family as input. Every family uses the same scoring and routing code. The compatibility target is the default single-linkage workflow in FAMSA 2.8.22. See [Accurate](ACCURATE.md) for the probabilistic mode, [provenance and references](../NOTICE.md) and [benchmark scope](../RESULTS.md).
 
 ## Input and output
 
 - Supply one or more ungapped, nonempty FASTA records. A header starts with `>` and has a nonempty label. Sequence lines accept `ARNDCQEGHILKMFPSTWYVBZX*U` in either case. Use no spaces, dots or gap characters within a sequence. Empty lines are skipped. Input compression is detected from the file contents.
 - The parser allows up to 10,000,000 input rows and 1,000,000 symbols per row. These are parser guards, far beyond the sizes established by the [benchmarks](../RESULTS.md). Algorithmic work, integer representations, memory and output size can be limiting much earlier.
-- The program treats U as X for scoring and rejects duplicate groups containing a U/X collision. It conservatively rejects a block of 64 identical standard amino acids starting at zero-based offset 64, 128, … if another residue follows the block. This avoids a known ambiguity in the reference multiword LCS carry behavior.
+- The program treats U as X for scoring and rejects duplicate groups containing a U/X collision. Exact conservatively rejects a block of 64 identical standard amino acids starting at zero-based offset 64, 128, … if another residue follows the block. This avoids a known ambiguity in the reference multiword LCS carry behavior.
 - Use unique labels. During refinement, distinct representative rows must have distinct full headers. Tree export additionally requires unique sequences and restricts labels to ASCII letters, digits, dots, underscores and hyphens.
 - Alignment output preserves row order and wraps at 60 characters. Case-only duplicates can share the first representative's letter case. Check `duplicate_case_changes` if you use lowercase masking. Gzip output consists of ordered, independent members.
-- Supply filesystem paths, including a new destination. There is no stdin/stdout streaming interface. The writer uses exclusive creation. An I/O error may leave a partial file. Check the exit status before using any output.
+- Supply a filesystem path as input. The output can be a new filename or `-` for stdout. Named files use exclusive creation. Shell redirection can overwrite an existing file. Diagnostics go to stderr. An I/O error may leave a partial file, so check the exit status.
+- The default `-t 0` uses the Linux CPU affinity count, with hardware concurrency as a fallback and a limit of 256. Specify a positive thread count for comparisons. Version 0.1.0 defaulted to one thread.
 
 ## 1. Group rows and choose a guide-tree backend
 
@@ -51,7 +52,17 @@ The thread count can affect refinement. A split of width at least 256 with two o
 
 ## Build and verification notes
 
-The [quick start](../README.md) uses `-march=native`. For a portable x86-64 CPU build, use `make -B CXXFLAGS="-O3 -march=x86-64"`. Force a rebuild with `-B` whenever changing compiler flags, toolkit or target architecture. The vectorized profile path requires AVX-512F, DQ, BW and VL. The CPU binary has no CUDA dependency.
+As an alternative to Make, use CMake 3.20 or newer. Set `-DWARPMSA_OPENMP=OFF` for the C++ thread backend. To build the optional CUDA target, add `-DWARPMSA_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` for an RTX 3090. Adjust the architecture for other GPUs. CUDA tests require an available device.
+
+```bash
+cmake -S . -B out -DWARPMSA_NATIVE=ON
+cmake --build out -j4
+ctest --test-dir out --output-on-failure
+```
+
+For the Make CUDA build, `make check-gpu CUDA_HOME=/usr/local/cuda ARCH=86` tests the guide tree and Accurate consistency. Run it on the target device with the same settings used to build the binary.
+
+The [quick start](../README.md) uses `-march=native`. For a portable x86-64 CPU build, use `make -B CXXFLAGS="-O3 -march=x86-64"`. Force a rebuild with `-B` whenever changing compiler flags, toolkit or target architecture. The default vectorized profile path requires AVX-512F, DQ, BW and VL. For an opt-in AVX2 profile kernel on AVX2-only builds, use -DWARP_ENABLE_AVX2_DP in CPPFLAGS or enable WARPMSA_AVX2_DP in CMake. The CPU binary has no CUDA dependency.
 
 An optional research target, `make wave ARCH=86`, produces `warpmsa-wave`. Only `--gpu --wave-min CELLS` enables attempts to use [tiled GPU profile alignment](../src/wave.cu) in that binary. Other eligibility checks still apply. This path was off in the reported timing comparisons. `make check-wave ARCH=86` tests GPU paths against CPU calculations on a compatible device.
 
@@ -69,3 +80,11 @@ The tests create temporary synthetic records. No benchmark inputs or reference e
 /path/to/famsa -t 6 proteins.fa reference.aligned.fa
 cmp reference.aligned.fa warpmsa.aligned.fa
 ```
+
+## Changes in 0.3.0-dev
+
+The original 64 MiB mask estimate is retained as part of the automatic GPU choice. Actual CPU execution budgets at most 1 GiB for the panel masks alone and computes the word count from the longest lane of each panel. Thus a CPU reference can remain vectorized on larger inputs. Other allocations are additional.
+
+For large profile merges let C bound the absolute substitution score, the gap penalties and the opening-to-extension correction. The fixed matrix has maximum magnitude 20405. The code chooses the maximum of 32768 and the opening penalty magnitude. A residue can pay at most one score and one credit against each opposing row. Two gaps contribute zero. Thus an absolute path bound is 2 C times (live residues in A times row count in B plus live residues in B times row count in A). The implementation checks twice this bound against the separation of the finite and unreachable score ranges. It first uses a conservative width product, then counts actual live residues if necessary. Where only the refined bound passes, the scalar solver avoids the extra SIMD prefix terms. Otherwise supported compilers use signed 128-bit accumulation with the same recurrence and tie behavior. On unsupported compilers such a merge stops with an error. This reasoning assumes valid column counts and the fixed scoring convention.
+
+The earlier guide and research-only GPU wave option concern Exact. See [the probability algorithm](ACCURATE.md) for the other modes.

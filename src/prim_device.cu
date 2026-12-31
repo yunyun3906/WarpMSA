@@ -365,7 +365,11 @@ void solve(const Input &h,Run &r){
             for(int i=0;i<batch;++i)step(i);
             if(fuse)commit<<<1,1,0,stream>>>(a,batch);
             CUDA_TRY(cudaStreamEndCapture(stream,&ctl.graph));
+#if CUDART_VERSION >= 12000
             CUDA_TRY(cudaGraphInstantiate(&ctl.exe,ctl.graph,0));
+#else
+            CUDA_TRY(cudaGraphInstantiate(&ctl.exe,ctl.graph,nullptr,nullptr,0));
+#endif
             for(;k+batch<=end;k+=batch){
                 CUDA_TRY(cudaGraphLaunch(ctl.exe,stream));
                 if((k&4095)==0)CUDA_TRY(cudaStreamSynchronize(stream));
